@@ -7,6 +7,8 @@ import { TelegramClient } from './telegram-client';
 import { BybitClient } from './bybit-client';
 import { PositionManager } from './position-manager';
 import { SignalParser } from './signal-parser';
+import { TrendAnalyzer } from './trend-analyzer';
+import { MarketTrend } from '../types/trend';
 import { getLogger, logSignalReceived, logApiError } from '../utils/logger';
 
 export class TradingBot {
@@ -14,13 +16,16 @@ export class TradingBot {
   private telegramClient: TelegramClient;
   private bybitClient: BybitClient;
   private positionManager: PositionManager;
+  private trendAnalyzer: TrendAnalyzer;
   private isRunning = false;
+  private trendUpdateInterval: NodeJS.Timeout | null = null;
 
   constructor(config: AppConfig) {
     this.config = config;
     this.telegramClient = new TelegramClient(config.telegram);
     this.bybitClient = new BybitClient(config.bybit);
     this.positionManager = new PositionManager(this.bybitClient);
+    this.trendAnalyzer = new TrendAnalyzer(getLogger(), config.bybit.testnet);
   }
 
   /**
@@ -51,11 +56,34 @@ export class TradingBot {
       // Start position monitoring
       this.positionManager.startMonitoring();
 
+      // Run initial trend analysis
+      logger.info('Running initial market trend analysis...');
+      try {
+        await this.trendAnalyzer.analyzeMarketTrend();
+        const currentTrend = this.trendAnalyzer.getLastAnalysis();
+        logger.info('Initial trend analysis completed', {
+          trend: currentTrend?.trend,
+          trendStrength: currentTrend?.trendStrength.toFixed(2),
+          confidence: currentTrend?.confidence,
+          btcTrend: currentTrend?.btcTrend
+        });
+      } catch (error) {
+        logger.warn('Initial trend analysis failed, will retry in 6 hours', {
+          error: error instanceof Error ? error.message : 'Unknown error'
+        });
+      }
+
+      // Schedule trend updates every 6 hours (21600000 ms)
+      this.trendUpdateInterval = setInterval(() => {
+        this.updateMarketTrend();
+      }, 6 * 60 * 60 * 1000);
+
       this.isRunning = true;
       logger.info('Trading bot started successfully', {
         telegramSource: this.config.telegram.signalSource,
         portfolioPercentage: this.config.bot.portfolioPercentage,
-        testnet: this.config.bybit.testnet
+        testnet: this.config.bybit.testnet,
+        trendUpdateInterval: '6 hours'
       });
 
       // Log initial account balance
@@ -87,6 +115,12 @@ export class TradingBot {
       logger.info('Stopping trading bot...');
       
       this.isRunning = false;
+
+      // Stop trend update interval
+      if (this.trendUpdateInterval) {
+        clearInterval(this.trendUpdateInterval);
+        this.trendUpdateInterval = null;
+      }
 
       // Stop position monitoring
       this.positionManager.stopMonitoring();
@@ -218,6 +252,13 @@ export class TradingBot {
         return;
       }
 
+      // Get dynamic portfolio percentage based on market trend
+      const dynamicPortfolioPercentage = this.trendAnalyzer.getDynamicPortfolioPercentage(
+        signal.direction
+      );
+
+      const currentTrend = this.trendAnalyzer.getLastAnalysis();
+
       logger.info('Executing trade', {
         messageId,
         signal: {
@@ -227,14 +268,18 @@ export class TradingBot {
           confidence: signal.confidence
         },
         portfolioValue,
-        portfolioPercentage: this.config.bot.portfolioPercentage
+        basePortfolioPercentage: this.config.bot.portfolioPercentage,
+        dynamicPortfolioPercentage,
+        marketTrend: currentTrend?.trend,
+        trendStrength: currentTrend?.trendStrength.toFixed(2),
+        trendConfidence: currentTrend?.confidence
       });
 
-      // Execute the trade through Bybit
+      // Execute the trade through Bybit with dynamic position sizing
       const tradeResult = await this.bybitClient.executeTrade(
         signal,
         portfolioValue,
-        this.config.bot.portfolioPercentage
+        dynamicPortfolioPercentage
       );
 
       // Create and track the position
@@ -340,5 +385,51 @@ export class TradingBot {
    */
   cleanupOldPositions(): number {
     return this.positionManager.cleanupOldPositions();
+  }
+
+  /**
+   * Update market trend (called every 6 hours)
+   */
+  private async updateMarketTrend(): Promise<void> {
+    const logger = getLogger();
+
+    try {
+      logger.info('Updating market trend analysis...');
+      const result = await this.trendAnalyzer.analyzeMarketTrend();
+
+      logger.info('Market trend updated', {
+        trend: result.trend,
+        trendStrength: result.trendStrength.toFixed(2),
+        confidence: result.confidence,
+        btcTrend: result.btcTrend,
+        timestamp: result.timestamp
+      });
+
+      // Log altcoin trends for visibility
+      const altcoinSummary: Record<string, string> = {};
+      result.altcoinTrends.forEach((trend, symbol) => {
+        altcoinSummary[symbol] = trend;
+      });
+      logger.debug('Altcoin trends', altcoinSummary);
+
+    } catch (error) {
+      logger.error('Failed to update market trend', {
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  }
+
+  /**
+   * Get current market trend analysis
+   */
+  getCurrentTrend(): ReturnType<TrendAnalyzer['getLastAnalysis']> {
+    return this.trendAnalyzer.getLastAnalysis();
+  }
+
+  /**
+   * Manually trigger a market trend update
+   */
+  async updateTrendNow(): Promise<void> {
+    await this.updateMarketTrend();
   }
 }
